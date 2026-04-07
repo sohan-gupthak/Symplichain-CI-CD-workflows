@@ -1,0 +1,84 @@
+name: Deploy — Staging
+
+on:
+  push:
+    branches: [staging]
+
+env:
+  PYTHON_VERSION: '3.11'
+  NODE_VERSION: '20'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install -r requirements.txt
+      - run: python manage.py test --settings=config.settings.test
+
+  deploy-backend:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ap-south-1
+
+      - name: SSH -> pull & restart on Staging EC2
+        uses: appleboy/ssh-action@v1
+        with:
+          host:     ${{ secrets.STAGING_EC2_HOST }}
+          username: ubuntu
+          key:      ${{ secrets.STAGING_SSH_KEY }}
+          script: |
+            cd /srv/symflow
+            git pull origin staging
+            source venv/bin/activate
+            pip install -r requirements.txt --quiet
+            python manage.py migrate --noinput
+            python manage.py collectstatic --noinput
+            sudo systemctl restart gunicorn
+            sudo systemctl restart celery
+            sudo nginx -t && sudo systemctl reload nginx
+
+  deploy-frontend:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+        env:
+          VITE_API_BASE: ${{ secrets.STAGING_API_BASE }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ap-south-1
+
+      - name: Sync build to S3 (staging bucket)
+        run: |
+          aws s3 sync dist/ s3://${{ secrets.STAGING_S3_BUCKET }}/ \
+            --delete --cache-control 'public,max-age=31536000,immutable'
+          aws s3 cp dist/index.html s3://${{ secrets.STAGING_S3_BUCKET }}/index.html \
+            --cache-control 'no-cache'
+
+      - name: Invalidate CloudFront cache
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id ${{ secrets.STAGING_CF_DIST_ID }} \
+            --paths '/*'
